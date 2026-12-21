@@ -1,0 +1,109 @@
+name: salespulse12
+
+x-db: &db
+  PGHOST: postgres
+  PGPORT: "5432"
+  PGUSER: salespulse
+  PGDATABASE: salespulse
+  PGPASSWORD: ${PULSE_DB_PASSWORD:?Run python prepare.py first}
+
+x-python: &python
+  build: .
+  restart: on-failure:5
+  init: true
+
+services:
+  kafka:
+    image: apache/kafka:4.1.2
+    environment:
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_LOG_DIRS: /var/lib/kafka/data/logs
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "kafka:9092", "--list"]
+      start_period: 25s
+      interval: 15s
+      timeout: 12s
+      retries: 10
+
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: salespulse
+      POSTGRES_DB: salespulse
+      POSTGRES_PASSWORD: ${PULSE_DB_PASSWORD:?Run python prepare.py first}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/01-sales.sql:ro
+      - ./seed:/seed:ro
+    healthcheck:
+      test: ["CMD-SHELL", "PGPASSWORD=$$POSTGRES_PASSWORD psql -h 127.0.0.1 -U salespulse -d salespulse -c 'SELECT 1 FROM sales LIMIT 1' >/dev/null"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+
+  api:
+    <<: *python
+    environment:
+      KAFKA_BROKER: kafka:9092
+    command: ["python", "-m", "uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports: ["127.0.0.1:8000:8000"]
+    depends_on:
+      kafka: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/openapi.json',timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  worker:
+    <<: *python
+    environment:
+      <<: *db
+      KAFKA_BROKER: kafka:9092
+    command: ["python", "pg_worker.py"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      kafka: {condition: service_healthy}
+
+  dashboard:
+    <<: *python
+    environment: *db
+    command: ["python", "-m", "streamlit", "run", "pg_dashboard.py", "--server.address=0.0.0.0", "--server.port=8501", "--server.headless=true", "--browser.gatherUsageStats=false"]
+    ports: ["127.0.0.1:8501:8501"]
+    depends_on:
+      postgres: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health',timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  simulator:
+    <<: *python
+    command: ["python", "simulator.py"]
+    environment:
+      API_URL: http://api:8000
+      INTERVAL_SECONDS: "2"
+    depends_on:
+      api: {condition: service_healthy}
+      worker: {condition: service_started}
+
+volumes:
+  pg_data:
+  kafka_data:
